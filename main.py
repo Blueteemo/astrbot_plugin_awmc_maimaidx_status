@@ -21,12 +21,6 @@ class StatusSnapshot(NamedTuple):
     fetched_at: float
 
 
-class ImageSnapshot(NamedTuple):
-    content: bytes
-    generated_at: float
-    source: str
-
-
 class AwmcMaimaiStatusPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -43,10 +37,6 @@ class AwmcMaimaiStatusPlugin(Star):
         }:
             self.screenshot_url = "https://mai.chongxi.us"
 
-        # 截图缓存
-        self._image_cache: Optional[ImageSnapshot] = None
-        self._cache_minutes = 5  # 截图缓存5分钟
-        self._screenshot_cached_at = 0.0
         self._screenshot_task: Optional[asyncio.Task] = None
         self._status_cache: Optional[StatusSnapshot] = None
         self._status_cached_at = 0.0
@@ -187,19 +177,21 @@ class AwmcMaimaiStatusPlugin(Star):
         snapshot = await self._fetch_status_snapshot()
         return self.format_status_blocks(snapshot.data, snapshot.fetched_at)
 
-    async def get_image_snapshot(self) -> Optional[ImageSnapshot]:
-        """获取图片及其生成时间、来源的不可变快照。"""
-        if self._image_cache and (
-            monotonic() - self._screenshot_cached_at < self._cache_minutes * 60
-        ):
-            logger.info("使用缓存的截图")
-            return self._image_cache
-        if self._screenshot_task is None or self._screenshot_task.done():
-            self._screenshot_task = asyncio.create_task(self._capture_image())
-            self._screenshot_task.add_done_callback(self._consume_task_exception)
-        return await asyncio.shield(self._screenshot_task)
+    def _finish_screenshot(self, task: asyncio.Task) -> None:
+        self._consume_task_exception(task)
+        if self._screenshot_task is task:
+            self._screenshot_task = None
 
-    async def _capture_image(self) -> Optional[ImageSnapshot]:
+    async def get_screenshot(self) -> Optional[bytes]:
+        """新查询实时截图，同时查询共享正在执行的截图任务。"""
+        task = self._screenshot_task
+        if task is None or task.done():
+            task = asyncio.create_task(self._capture_image())
+            self._screenshot_task = task
+            task.add_done_callback(self._finish_screenshot)
+        return await asyncio.shield(task)
+
+    async def _capture_image(self) -> Optional[bytes]:
         try:
             # 使用 playwright 直接截图外部网页
             from playwright.async_api import async_playwright
@@ -242,24 +234,15 @@ class AwmcMaimaiStatusPlugin(Star):
                     screenshot_bytes = await page.screenshot(
                         full_page=True, type="png", animations="disabled", timeout=10000
                     )
-                    taken_at = time.time()
 
                 finally:
                     await browser.close()
 
-            source = (ATTRIBUTION if self.screenshot_url.rstrip("/") == DEFAULT_PAGE
-                      else f"截图页面：{self.screenshot_url}")
-            return self._cache_image(screenshot_bytes, source, taken_at)
+            return screenshot_bytes
 
         except Exception as e:
             logger.error(f"Playwright 截图失败: {e}")
             return None
-
-    def _cache_image(self, content: bytes, source: str, taken_at: Optional[float] = None) -> ImageSnapshot:
-        snapshot = ImageSnapshot(content, time.time() if taken_at is None else taken_at, source)
-        self._image_cache = snapshot
-        self._screenshot_cached_at = monotonic()
-        return snapshot
 
     @filter.command("mais")
     async def maidx_status(self, event: AstrMessageEvent, mode: str = ""):
@@ -277,15 +260,10 @@ class AwmcMaimaiStatusPlugin(Star):
             # 图片模式
             if use_image:
                 yield event.plain_result("正在获取截图，请稍候...")
-                snapshot = await self.get_image_snapshot()
-                if snapshot:
-                    taken = datetime.fromtimestamp(snapshot.generated_at, BEIJING)
-                    yield event.plain_result(
-                        f"截图时间：{taken:%Y-%m-%d %H:%M:%S} UTC+8\n"
-                        f"{snapshot.source}"
-                    )
+                screenshot = await self.get_screenshot()
+                if screenshot:
                     from astrbot.api.message_components import Image
-                    yield event.chain_result([Image.fromBytes(snapshot.content)])
+                    yield event.chain_result([Image.fromBytes(screenshot)])
                 else:
                     yield event.plain_result("网页截图失败，下面是文字状态")
                     # 失败时回退到文本
