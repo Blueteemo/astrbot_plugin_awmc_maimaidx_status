@@ -81,16 +81,21 @@ class FetchTests(unittest.IsolatedAsyncioTestCase):
                 p=plugin.AwmcMaimaiStatusPlugin(None,{'output_mode':default})
                 async def blocks(): return ['title','services','source']
                 async def image(): return b'png'
-                p.build_status_blocks=blocks; p.get_screenshot=image
+                p.build_status_blocks=blocks; p._capture_image=AsyncMock(side_effect=image)
                 results=[r async for r in p.maidx_status(Event(),mode)]
                 self.assertEqual(results[-1][0],wanted)
+                if mode == "image":
+                    p._capture_image.assert_awaited_once()
+                    self.assertEqual(results[-1], ("chain", [b"png"]))
+                else:
+                    p._capture_image.assert_not_awaited()
     async def test_image_failure_falls_back(self):
         class Event:
             def plain_result(self,text): return text
         p=plugin.AwmcMaimaiStatusPlugin(None,{})
         async def image(): return None
         async def blocks(): return ['text fallback']
-        p.get_screenshot=image; p.build_status_blocks=blocks
+        p._capture_image=AsyncMock(side_effect=image); p.build_status_blocks=blocks
         results=[r async for r in p.maidx_status(Event(),'image')]
         self.assertEqual(results[-1],'text fallback')
     async def test_http_and_schema(self):
@@ -232,10 +237,14 @@ class CacheTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0)
             return None
         self.p._capture_image = AsyncMock(side_effect=fail)
-        self.assertEqual(await asyncio.gather(*(self.p.get_screenshot() for _ in range(4))), [None]*4)
-        self.assertEqual(self.p._capture_image.await_count, 1)
-        self.assertIsNone(await self.p.get_screenshot())
-        self.assertEqual(self.p._capture_image.await_count, 2)
+        with patch.object(plugin, "monotonic", return_value=100) as clock:
+            self.assertEqual(await asyncio.gather(*(self.p.get_screenshot() for _ in range(4))), [None]*4)
+            self.assertEqual(self.p._capture_image.await_count, 1)
+            with self.assertRaises(plugin.ScreenshotCooldown):
+                await self.p.get_screenshot()
+            clock.return_value += plugin.SCREENSHOT_COOLDOWN_SECONDS
+            self.assertIsNone(await self.p.get_screenshot())
+            self.assertEqual(self.p._capture_image.await_count, 2)
     async def test_failure_does_not_cache_or_return_expired_data(self):
         with patch.object(plugin, "monotonic", return_value=100) as clock:
             await self.p.fetch_status()
@@ -262,19 +271,35 @@ class CacheTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0)
             return b"png"
         self.p._capture_image = AsyncMock(side_effect=capture)
-        self.assertEqual(await asyncio.gather(*(self.p.get_screenshot() for _ in range(4))), [b"png"]*4)
-        self.assertEqual(self.p._capture_image.await_count, 1)
-        self.assertIsNone(self.p._screenshot_task)
-        self.assertEqual(await self.p.get_screenshot(), b"png")
-        self.assertEqual(self.p._capture_image.await_count, 2)
+        with patch.object(plugin, "monotonic", return_value=100) as clock:
+            self.assertEqual(await asyncio.gather(*(self.p.get_screenshot() for _ in range(4))), [b"png"]*4)
+            self.assertEqual(self.p._capture_image.await_count, 1)
+            self.assertIsNone(self.p._screenshot_task)
+            clock.return_value = 109.1
+            with self.assertRaises(plugin.ScreenshotCooldown) as err:
+                await self.p.get_screenshot()
+            self.assertEqual(err.exception.seconds, 1)
+            self.assertEqual(self.p._capture_image.await_count, 1)
+            clock.return_value = 110
+            self.assertEqual(await self.p.get_screenshot(), b"png")
+            self.assertEqual(self.p._capture_image.await_count, 2)
 
     async def test_success_has_one_progress_notice_then_image_and_no_caption(self):
-        self.p.get_screenshot = AsyncMock(return_value=b"png")
+        self.p._capture_image = AsyncMock(return_value=b"png")
         event = types.SimpleNamespace(plain_result=lambda t:("text",t),chain_result=lambda c:("chain",c))
         components = types.SimpleNamespace(Image=types.SimpleNamespace(fromBytes=lambda b:b))
         with patch.dict(sys.modules, {"astrbot.api.message_components":components}):
             result = [r async for r in self.p.maidx_status(event, "image")]
         self.assertEqual(result, [("text","正在获取截图，请稍候..."),("chain", [b"png"])])
+
+    async def test_cooldown_only_reports_retry_and_neither_reuses_png_nor_starts_browser(self):
+        self.p._capture_image = AsyncMock(return_value=b"first")
+        event = types.SimpleNamespace(plain_result=lambda t: t)
+        with patch.object(plugin, "monotonic", return_value=100):
+            self.assertEqual(await self.p.get_screenshot(), b"first")
+            result = [r async for r in self.p.maidx_status(event, "image")]
+        self.assertEqual(result, ["截图请求太频繁，请 10 秒后再试"])
+        self.p._capture_image.assert_awaited_once()
 
 class FailureTests(unittest.IsolatedAsyncioTestCase):
     async def test_http_errors_and_bad_json(self):
@@ -337,23 +362,32 @@ class ImageSnapshotTests(unittest.IsolatedAsyncioTestCase):
         p=plugin.AwmcMaimaiStatusPlugin(None,{'screenshot_url':'https://example.org/status'})
         page=self.page()
         pw,browser=self.browser(page)
-        with patch.dict(sys.modules,{'playwright.async_api':pw}), patch('builtins.open',side_effect=AssertionError('must not write screenshot')):
+        with patch.dict(sys.modules,{'playwright.async_api':pw}), patch('builtins.open',side_effect=AssertionError('must not write screenshot')), patch.object(plugin,"monotonic",return_value=100) as clock:
             first=await p.get_screenshot()
+            clock.return_value += plugin.SCREENSHOT_COOLDOWN_SECONDS
             second=await p.get_screenshot()
         page.wait_for_function.assert_not_awaited()
         self.assertEqual((first,second),(b'first image',b'second image'))
         self.assertEqual(browser.close.await_count,2)
 
-    async def test_default_screenshot_waits_for_live_badge(self):
-        p=plugin.AwmcMaimaiStatusPlugin(None,{})
-        page = self.page()
-        pw,_=self.browser(page)
-        with patch.dict(sys.modules,{'playwright.async_api':pw}):
-            screenshot=await p.get_screenshot()
-        page.goto.assert_awaited_once_with('https://mai.chongxi.us', wait_until='domcontentloaded', timeout=15000)
-        page.wait_for_function.assert_awaited_once()
-        page.screenshot.assert_awaited_once_with(full_page=True, type='png', animations='disabled', timeout=10000)
-        self.assertEqual(screenshot,b'first image')
+    async def test_default_screenshot_waits_for_live_badge_even_with_options(self):
+        for url in ("https://mai.chongxi.us", "https://mai.chongxi.us/?theme=dark#dashboard"):
+            with self.subTest(url=url):
+                p=plugin.AwmcMaimaiStatusPlugin(None,{"screenshot_url":url})
+                page = self.page()
+                pw,_=self.browser(page)
+                with patch.dict(sys.modules,{'playwright.async_api':pw}):
+                    screenshot=await p.get_screenshot()
+                page.goto.assert_awaited_once_with(url, wait_until='domcontentloaded', timeout=15000)
+                page.wait_for_function.assert_awaited_once()
+                page.screenshot.assert_awaited_once_with(full_page=True, type='png', animations='disabled', timeout=10000)
+                self.assertEqual(screenshot,b'first image')
+
+    def test_dashboard_url_match_requires_the_default_origin_and_path(self):
+        match=plugin.AwmcMaimaiStatusPlugin._is_default_dashboard
+        self.assertTrue(match("https://MAI.CHONGXI.US:443/#status"))
+        for url in ("https://mai.chongxi.us:444/", "https://mai.chongxi.us/help", "https://status.example.org/"):
+            self.assertFalse(match(url))
 
     async def test_default_page_without_live_badge_does_not_send_a_picture(self):
         p=plugin.AwmcMaimaiStatusPlugin(None,{})

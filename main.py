@@ -1,5 +1,7 @@
 import asyncio
 import copy
+from math import ceil
+from urllib.parse import urlsplit
 import re
 import time
 from time import monotonic
@@ -12,8 +14,15 @@ from astrbot.api import AstrBotConfig, logger
 
 
 DEFAULT_PAGE = "https://mai.chongxi.us"
+SCREENSHOT_COOLDOWN_SECONDS = 10
 ATTRIBUTION = "数据来源：isMaiDown by Chongxi"
 BEIJING = timezone(timedelta(hours=8))
+
+
+class ScreenshotCooldown(Exception):
+    def __init__(self, seconds: int):
+        self.seconds = seconds
+        super().__init__(seconds)
 
 
 class StatusSnapshot(NamedTuple):
@@ -38,6 +47,7 @@ class AwmcMaimaiStatusPlugin(Star):
             self.screenshot_url = "https://mai.chongxi.us"
 
         self._screenshot_task: Optional[asyncio.Task] = None
+        self._next_screenshot_at: Optional[float] = None
         self._status_cache: Optional[StatusSnapshot] = None
         self._status_cached_at = 0.0
         self._status_cache_seconds = 30
@@ -177,19 +187,44 @@ class AwmcMaimaiStatusPlugin(Star):
         snapshot = await self._fetch_status_snapshot()
         return self.format_status_blocks(snapshot.data, snapshot.fetched_at)
 
+    @staticmethod
+    def _is_default_dashboard(url: str) -> bool:
+        try:
+            parts = urlsplit(url)
+            return (
+                parts.scheme == "https"
+                and parts.hostname == urlsplit(DEFAULT_PAGE).hostname
+                and parts.port in (None, 443)
+                and parts.username is None
+                and parts.path in ("", "/")
+            )
+        except ValueError:
+            return False
+
     def _finish_screenshot(self, task: asyncio.Task) -> None:
         self._consume_task_exception(task)
         if self._screenshot_task is task:
+            self._next_screenshot_at = monotonic() + SCREENSHOT_COOLDOWN_SECONDS
             self._screenshot_task = None
 
-    async def get_screenshot(self) -> Optional[bytes]:
-        """新查询实时截图，同时查询共享正在执行的截图任务。"""
+    def _start_screenshot(self) -> asyncio.Task:
         task = self._screenshot_task
-        if task is None or task.done():
-            task = asyncio.create_task(self._capture_image())
-            self._screenshot_task = task
-            task.add_done_callback(self._finish_screenshot)
-        return await asyncio.shield(task)
+        if task is not None:
+            if not task.done():
+                return task
+            self._finish_screenshot(task)
+        if self._next_screenshot_at is not None:
+            remaining = self._next_screenshot_at - monotonic()
+            if remaining > 0:
+                raise ScreenshotCooldown(ceil(remaining))
+        task = asyncio.create_task(self._capture_image())
+        self._screenshot_task = task
+        task.add_done_callback(self._finish_screenshot)
+        return task
+
+    async def get_screenshot(self) -> Optional[bytes]:
+        """并发查询共享任务，冷却后重新截图，不复用旧图。"""
+        return await asyncio.shield(self._start_screenshot())
 
     async def _capture_image(self) -> Optional[bytes]:
         try:
@@ -217,7 +252,7 @@ class AwmcMaimaiStatusPlugin(Star):
                     if response is None or not 200 <= response.status < 400:
                         raise RuntimeError("状态页未能加载")
 
-                    if self.screenshot_url.rstrip("/") == DEFAULT_PAGE:
+                    if self._is_default_dashboard(self.screenshot_url):
                         # 数据和图表异步就绪；实时连接不必等到全站网络空闲。
                         await page.get_by_role(
                             "heading", name="服务器状态", exact=True
@@ -259,8 +294,13 @@ class AwmcMaimaiStatusPlugin(Star):
         try:
             # 图片模式
             if use_image:
+                try:
+                    screenshot_task = self._start_screenshot()
+                except ScreenshotCooldown as e:
+                    yield event.plain_result(f"截图请求太频繁，请 {e.seconds} 秒后再试")
+                    return
                 yield event.plain_result("正在获取截图，请稍候...")
-                screenshot = await self.get_screenshot()
+                screenshot = await asyncio.shield(screenshot_task)
                 if screenshot:
                     from astrbot.api.message_components import Image
                     yield event.chain_result([Image.fromBytes(screenshot)])
