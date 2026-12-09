@@ -5,7 +5,8 @@ import sys
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, mock_open, patch
+from unittest.mock import AsyncMock, patch
+from datetime import datetime
 
 for name in ('astrbot', 'astrbot.api', 'astrbot.api.event', 'astrbot.api.star'):
     sys.modules[name] = types.ModuleType(name)
@@ -38,7 +39,7 @@ class StatusTests(unittest.TestCase):
 
     def test_verdict_over_legacy(self):
         s=self.text(status='normal',verdict='recovering',services=[])
-        self.assertIn('总体状态：🟨恢复中',s)
+        self.assertIn('舞萌DX 服务器状态\n🟨恢复中',s)
     def test_all_states(self):
         for state, label in {'normal':'🟩正常','ok':'🟩正常','recovering':'🟨恢复中',
                              'degraded':'🟨性能下降','outage':'🟥宕机','down':'🟥宕机',
@@ -48,16 +49,20 @@ class StatusTests(unittest.TestCase):
     def test_no_services(self): self.assertIn('暂无服务数据',self.text(services=[]))
     def test_nullable_fields(self):
         s=self.text(services=[None,{'name':'NET','state':'nodata','latency':None}],broadcast=None,reports=None)
-        self.assertNotIn('当前延迟',s)
-    def test_zero_latency(self): self.assertIn('  当前延迟：0 ms',self.text(services=[{'latency':0}]).splitlines())
+        self.assertNotIn(' ms',s)
+    def test_zero_latency(self): self.assertIn('（0 ms）',self.text(services=[{'latency':0}]))
     def test_invalid_latency(self):
         for value in (-1,True,float('nan'),float('inf'),'5'):
-            self.assertNotIn('当前延迟',self.text(services=[{'latency':value}]))
-    def test_reports_not_outages(self):
-        self.assertIn('不等同于服务宕机次数',self.text(reports={'anomaly_count':2,'normal_count':3}))
+            self.assertNotIn(' ms',self.text(services=[{'latency':value}]))
+    def test_only_positive_report_totals_are_shown(self):
+        content = self.text(reports={'anomaly_count':2,'normal_count':0})
+        self.assertIn('【近 1 小时玩家上报】\n异常 2 条，正常 0 条',content)
+        self.assertNotIn('宕机次数',content)
+        self.assertNotIn('玩家上报',self.text(reports={'anomaly_count':0,'normal_count':0}))
     def test_attribution_no_old_metrics(self):
         s=self.text(services=[])
-        self.assertIn('数据来源于 isMaiDown by Chongxi',s)
+        self.assertTrue(s.endswith('数据来源：isMaiDown by Chongxi'))
+        self.assertNotIn('https://mai.chongxi.us', s)
         self.assertNotIn('可用率',s); self.assertNotIn('15分钟',s)
     def test_broadcast(self): self.assertIn('【公告】\n维护',self.text(broadcast={'msg':' 维护 '}))
 
@@ -69,12 +74,13 @@ class FetchTests(unittest.IsolatedAsyncioTestCase):
             def chain_result(self,chain): return ('chain',chain)
             def get_self_id(self): return '12345'
         components=types.SimpleNamespace(
-            Nodes=lambda **kw:kw, Node=lambda **kw:kw, Plain=lambda **kw:kw)
+            Nodes=lambda **kw:kw, Node=lambda **kw:kw, Plain=lambda **kw:kw,
+            Image=types.SimpleNamespace(fromBytes=lambda b:b))
         with patch.dict(sys.modules,{'astrbot.api.message_components':components}):
-            for default,mode,wanted in [('text','','text'),('text','forward','chain'),('image','text','text'),('forward','image','image')]:
+            for default,mode,wanted in [('text','','text'),('text','forward','chain'),('image','text','text'),('forward','image','chain')]:
                 p=plugin.AwmcMaimaiStatusPlugin(None,{'output_mode':default})
                 async def blocks(): return ['title','services','source']
-                async def image(): return plugin.ImageSnapshot('https://example.org/image.png',1000,'source')
+                async def image(): return plugin.ImageSnapshot(b'png',1000,'source')
                 p.build_status_blocks=blocks; p.get_image_snapshot=image
                 results=[r async for r in p.maidx_status(Event(),mode)]
                 self.assertEqual(results[-1][0],wanted)
@@ -132,8 +138,46 @@ class RobustnessTests(unittest.TestCase):
         for count in (-1, True, "3", 1.5, None):
             text = "\n".join(self.p.format_status_blocks({"reports": {"anomaly_count": count, "normal_count": 0}}))
             self.assertNotIn("玩家上报", text)
-    def test_utc_timestamp(self):
-        self.assertEqual(self.p.format_timestamp(0), "1970-01-01 00:00:00 UTC")
+    def test_close_timestamps_only_show_data_time(self):
+        received = datetime.fromisoformat("2026-12-10T05:27:47+08:00").timestamp()
+        for supplied in ("2026-12-09T21:27:47Z", "2026-12-09T21:27:46Z", "2026-12-09T21:26:48Z"):
+            with self.subTest(supplied=supplied):
+                self.assertEqual(self.p._format_times(supplied, received),
+                    f"数据时间：{self.p._source_time(supplied):%H:%M:%S} UTC+8")
+
+    def test_sixty_second_boundary_shows_both_times(self):
+        received = datetime.fromisoformat("2026-12-10T05:27:47+08:00").timestamp()
+        self.assertEqual(self.p._format_times("2026-12-09T21:26:47Z", received),
+            "数据时间：05:26:47 UTC+8\n获取时间：05:27:47 UTC+8")
+
+    def test_stale_data_crosses_midnight_in_beijing(self):
+        received = datetime.fromisoformat("2026-12-10T00:01:05+08:00").timestamp()
+        self.assertEqual(self.p._format_times("2026-12-09T15:59:58+00:00", received),
+            "数据时间：2026-12-09 23:59:58 UTC+8\n获取时间：2026-12-10 00:01:05 UTC+8")
+
+    def test_close_data_crossing_midnight_keeps_its_date(self):
+        received = datetime.fromisoformat("2026-12-10T00:00:05+08:00").timestamp()
+        self.assertEqual(self.p._format_times("2026-12-09T15:59:58+00:00", received),
+            "数据时间：2026-12-09 23:59:58 UTC+8")
+
+    def test_no_timezone_does_not_guess(self):
+        for raw in (None, "2026-12-10T05:27:47", "unknown", "0001-01-01T00:00:00+23:00"):
+            with self.subTest(raw=raw):
+                self.assertEqual(self.p._format_times(raw, 1000), "获取时间：08:16:40 UTC+8")
+
+    def test_only_identical_maintenance_windows_are_collapsed(self):
+        data = dict(verdict="maintenance", services=[
+            {"name":"NET","state":"maintenance","duration_text":"维护窗口 4-7 点"},
+            {"name":"会员","state":"maintenance","duration_text":"维护窗口 4-7 点"},
+        ])
+        s = "\n".join(self.p.format_status_blocks(data))
+        self.assertIn("维护中（04:00 至 07:00）", s)
+        self.assertNotIn("维护窗口 4-7 点", s)
+        data["services"][1]["duration_text"] = "维护窗口 4-8 点"
+        s = "\n".join(self.p.format_status_blocks(data))
+        self.assertIn("维护窗口 4-7 点", s)
+        self.assertIn("维护窗口 4-8 点", s)
+        self.assertNotIn("04:00 至 07:00", s)
 
 class CacheTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -187,11 +231,11 @@ class CacheTests(unittest.IsolatedAsyncioTestCase):
         async def fail():
             await asyncio.sleep(0)
             return None
-        self.p._capture_or_render_image = AsyncMock(side_effect=fail)
+        self.p._capture_image = AsyncMock(side_effect=fail)
         self.assertEqual(await asyncio.gather(*(self.p.get_image_snapshot() for _ in range(4))), [None]*4)
-        self.assertEqual(self.p._capture_or_render_image.await_count, 1)
+        self.assertEqual(self.p._capture_image.await_count, 1)
         self.assertIsNone(await self.p.get_image_snapshot())
-        self.assertEqual(self.p._capture_or_render_image.await_count, 2)
+        self.assertEqual(self.p._capture_image.await_count, 2)
     async def test_failure_does_not_cache_or_return_expired_data(self):
         with patch.object(plugin, "monotonic", return_value=100) as clock:
             await self.p.fetch_status()
@@ -207,7 +251,7 @@ class CacheTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(plugin.time, "time", return_value=1010):
             second = await self.p.build_status_blocks()
         self.assertEqual(first, second)
-        self.assertIn("00:16:40 UTC（30秒内复用）", first[0])
+        self.assertIn("获取时间：08:16:40 UTC+8", first)
     async def test_wall_clock_jump_does_not_expire_cache(self):
         with patch.object(plugin, "monotonic", return_value=100), patch.object(plugin.time, "time", side_effect=[1000, -100000]):
             await self.p.fetch_status()
@@ -216,25 +260,26 @@ class CacheTests(unittest.IsolatedAsyncioTestCase):
     async def test_screenshot_cache_expiry_and_lock(self):
         async def capture():
             await asyncio.sleep(0)
-            return self.p._cache_image("https://example.org/image.png", "source")
-        self.p._capture_or_render_image = AsyncMock(side_effect=capture)
+            return self.p._cache_image(b"png", "source")
+        self.p._capture_image = AsyncMock(side_effect=capture)
         with patch.object(plugin, "monotonic", return_value=100) as clock:
             await asyncio.gather(*(self.p.get_image_snapshot() for _ in range(4)))
-            self.assertEqual(self.p._capture_or_render_image.await_count, 1)
+            self.assertEqual(self.p._capture_image.await_count, 1)
             clock.return_value = 399
             await self.p.get_image_snapshot()
-            self.assertEqual(self.p._capture_or_render_image.await_count, 1)
+            self.assertEqual(self.p._capture_image.await_count, 1)
             clock.return_value = 400
             await self.p.get_image_snapshot()
-            self.assertEqual(self.p._capture_or_render_image.await_count, 2)
+            self.assertEqual(self.p._capture_image.await_count, 2)
     async def test_image_caption_contains_time_and_source(self):
-        self.p.get_image_snapshot = AsyncMock(return_value=plugin.ImageSnapshot("image.png",1000,"isMaiDown by Chongxi"))
-        event = types.SimpleNamespace(plain_result=lambda t:("text",t),image_result=lambda p:("image",p))
-        result = [r async for r in self.p.maidx_status(event, "image")]
-        self.assertIn("00:16:40 UTC", result[-2][1])
-        self.assertIn("最多缓存5分钟", result[-2][1])
+        self.p.get_image_snapshot = AsyncMock(return_value=plugin.ImageSnapshot(b"png",1000,"isMaiDown by Chongxi"))
+        event = types.SimpleNamespace(plain_result=lambda t:("text",t),chain_result=lambda c:("chain",c))
+        components = types.SimpleNamespace(Image=types.SimpleNamespace(fromBytes=lambda b:b))
+        with patch.dict(sys.modules, {"astrbot.api.message_components":components}):
+            result = [r async for r in self.p.maidx_status(event, "image")]
+        self.assertIn("截图时间：1970-01-01 08:16:40 UTC+8", result[-2][1])
         self.assertIn("isMaiDown by Chongxi", result[-2][1])
-        self.assertEqual(result[-1], ("image", "image.png"))
+        self.assertEqual(result[-1], ("chain", [b"png"]))
 
 class FailureTests(unittest.IsolatedAsyncioTestCase):
     async def test_http_errors_and_bad_json(self):
@@ -275,11 +320,10 @@ class FailureTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(sys.modules,{"playwright.async_api":types.SimpleNamespace(async_playwright=Manager)}):
             result = await p.get_image_snapshot()
         browser.close.assert_awaited_once()
-        self.assertEqual(result.content, "https://example.org/image.png")
-        self.assertGreater(result.generated_at, 0)
-        self.assertIn("isMaiDown by Chongxi", result.source)
-        self.assertEqual(await p.get_image_snapshot(), result)
-        p.text_to_image.assert_awaited_once()
+        self.assertIsNone(result)
+        self.assertIsNone(p._image_cache)
+        p.build_status_blocks.assert_not_awaited()
+        p.text_to_image.assert_not_awaited()
 
 class ImageSnapshotTests(unittest.IsolatedAsyncioTestCase):
     def browser(self, page):
@@ -290,8 +334,10 @@ class ImageSnapshotTests(unittest.IsolatedAsyncioTestCase):
             async def __aexit__(self,*args): pass
         return types.SimpleNamespace(async_playwright=Manager),browser
     def page(self):
-        return types.SimpleNamespace(add_init_script=AsyncMock(),set_viewport_size=AsyncMock(),
-            goto=AsyncMock(return_value=types.SimpleNamespace(status=200)),wait_for_timeout=AsyncMock(),
+        return types.SimpleNamespace(set_viewport_size=AsyncMock(),
+            goto=AsyncMock(return_value=types.SimpleNamespace(status=200)), evaluate=AsyncMock(),
+            get_by_role=lambda *a, **k: types.SimpleNamespace(first=types.SimpleNamespace(wait_for=AsyncMock())),
+            wait_for_function=AsyncMock(),
             screenshot=AsyncMock(side_effect=[b'first image',b'second image']))
     async def test_delayed_send_keeps_image_time_and_source_after_refresh(self):
         p=plugin.AwmcMaimaiStatusPlugin(None,{'screenshot_url':'https://example.org/status'})
@@ -302,35 +348,41 @@ class ImageSnapshotTests(unittest.IsolatedAsyncioTestCase):
             first=p.maidx_status(event,'image')
             await anext(first)
             caption=await anext(first)
-            self.assertIn('00:16:40 UTC',caption[1])
+            self.assertIn('08:16:40 UTC+8',caption[1])
             self.assertIn('截图页面：https://example.org/status',caption[1])
             self.assertNotIn('isMaiDown',caption[1])
             clock.return_value=400; wall.return_value=1300
             second=[r async for r in p.maidx_status(event,'image')]
-            self.assertIn('00:21:40 UTC',second[-2][1])
+            self.assertIn('08:21:40 UTC+8',second[-2][1])
             self.assertEqual(second[-1],('chain',[('bytes',b'second image')]))
             self.assertEqual(await anext(first),('chain',[('bytes',b'first image')]))
             await first.aclose()
         self.assertEqual(browser.close.await_count,2)
     async def test_default_screenshot_attribution(self):
         p=plugin.AwmcMaimaiStatusPlugin(None,{})
-        pw,_=self.browser(self.page())
+        page = self.page()
+        pw,_=self.browser(page)
         with patch.dict(sys.modules,{'playwright.async_api':pw}):
             snapshot=await p.get_image_snapshot()
+        page.goto.assert_awaited_once_with('https://mai.chongxi.us', wait_until='domcontentloaded', timeout=15000)
+        page.wait_for_function.assert_awaited_once()
+        page.screenshot.assert_awaited_once_with(full_page=True, type='png', animations='disabled', timeout=10000)
         self.assertIn('isMaiDown by Chongxi',snapshot.source)
         self.assertEqual(snapshot.content,b'first image')
         with self.assertRaises(AttributeError): snapshot.generated_at=0
-    async def test_custom_page_fallback_preserves_api_attribution_and_local_bytes(self):
-        p=plugin.AwmcMaimaiStatusPlugin(None,{'screenshot_url':'https://example.org/status'})
-        page=self.page();page.goto.side_effect=TimeoutError()
-        pw,_=self.browser(page)
+    async def test_default_page_without_live_badge_does_not_send_a_picture(self):
+        p=plugin.AwmcMaimaiStatusPlugin(None,{})
+        page=self.page();page.wait_for_function.side_effect=TimeoutError()
+        pw,browser=self.browser(page)
         p.build_status_blocks=AsyncMock(return_value=['isMaiDown status'])
-        p.text_to_image=AsyncMock(return_value='/tmp/renderer.png')
-        with patch.dict(sys.modules,{'playwright.async_api':pw}), patch.object(Path,'read_bytes',return_value=b'rendered API text') as read:
-            snapshot=await p.get_image_snapshot()
-        read.assert_called_once()
-        self.assertEqual(snapshot.content,b'rendered API text')
-        self.assertIn('isMaiDown by Chongxi',snapshot.source)
-        self.assertNotIn('example.org/status',snapshot.source)
+        p.text_to_image=AsyncMock()
+        with patch.dict(sys.modules,{'playwright.async_api':pw}):
+            event = types.SimpleNamespace(plain_result=lambda t:t)
+            results = [r async for r in p.maidx_status(event,'image')]
+        self.assertEqual(results[-2:],['网页截图失败，下面是文字状态','isMaiDown status'])
+        self.assertIsNone(p._image_cache)
+        page.screenshot.assert_not_awaited()
+        p.text_to_image.assert_not_awaited()
+        browser.close.assert_awaited_once()
 
 if __name__ == "__main__": unittest.main()

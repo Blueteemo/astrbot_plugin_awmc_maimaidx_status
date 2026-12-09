@@ -1,18 +1,28 @@
 import asyncio
 import copy
+import re
 import time
 from time import monotonic
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional, NamedTuple
-from pathlib import Path
 
 from astrbot.api.event import filter, AstrMessageEvent
 from astrbot.api.star import Context, Star, register
 from astrbot.api import AstrBotConfig, logger
 
 
+DEFAULT_PAGE = "https://mai.chongxi.us"
+ATTRIBUTION = "数据来源：isMaiDown by Chongxi"
+BEIJING = timezone(timedelta(hours=8))
+
+
+class StatusSnapshot(NamedTuple):
+    data: dict
+    fetched_at: float
+
+
 class ImageSnapshot(NamedTuple):
-    content: bytes | str
+    content: bytes
     generated_at: float
     source: str
 
@@ -38,9 +48,8 @@ class AwmcMaimaiStatusPlugin(Star):
         self._cache_minutes = 5  # 截图缓存5分钟
         self._screenshot_cached_at = 0.0
         self._screenshot_task: Optional[asyncio.Task] = None
-        self._status_cache: Optional[dict] = None
+        self._status_cache: Optional[StatusSnapshot] = None
         self._status_cached_at = 0.0
-        self._status_fetched_at = 0.0
         self._status_cache_seconds = 30
         self._status_task: Optional[asyncio.Task] = None
 
@@ -62,22 +71,24 @@ class AwmcMaimaiStatusPlugin(Star):
             task.exception()
 
     async def fetch_status(self) -> dict:
+        return copy.deepcopy((await self._fetch_status_snapshot()).data)
+
+    async def _fetch_status_snapshot(self) -> StatusSnapshot:
         if self._status_cache is not None and (
             monotonic() - self._status_cached_at < self._status_cache_seconds
         ):
-            return copy.deepcopy(self._status_cache)
+            return self._status_cache
         # Concurrent callers share success or failure, without caching failures.
         if self._status_task is None or self._status_task.done():
             self._status_task = asyncio.create_task(self._refresh_status())
             self._status_task.add_done_callback(self._consume_task_exception)
-        return copy.deepcopy(await asyncio.shield(self._status_task))
+        return await asyncio.shield(self._status_task)
 
-    async def _refresh_status(self) -> dict:
+    async def _refresh_status(self) -> StatusSnapshot:
         data = await self._request_status()
-        self._status_cache = copy.deepcopy(data)
+        self._status_cache = StatusSnapshot(copy.deepcopy(data), time.time())
         self._status_cached_at = monotonic()
-        self._status_fetched_at = time.time()
-        return data
+        return self._status_cache
 
     async def _request_status(self) -> dict:
         import aiohttp
@@ -96,52 +107,85 @@ class AwmcMaimaiStatusPlugin(Star):
         return value.strip() if isinstance(value, str) and value.strip() else default
 
     @staticmethod
-    def format_timestamp(timestamp: float) -> str:
-        return datetime.fromtimestamp(timestamp, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    def _source_time(value: object) -> Optional[datetime]:
+        if isinstance(value, str):
+            try:
+                dt = datetime.fromisoformat(value.strip())
+                if dt.tzinfo is not None:
+                    return dt.astimezone(BEIJING)
+            except (ValueError, OverflowError):
+                pass
+        return None
 
-    def format_status_blocks(self, data: dict) -> list:
+    @classmethod
+    def _format_times(cls, source: object, fetched_at: float) -> str:
+        data_time = cls._source_time(source)
+        fetched = datetime.fromtimestamp(fetched_at, BEIJING)
+        if data_time is None:
+            return f"获取时间：{fetched:%H:%M:%S} UTC+8"
+        show_both = abs((fetched - data_time).total_seconds()) >= 60
+        fmt = "%Y-%m-%d %H:%M:%S" if data_time.date() != fetched.date() else "%H:%M:%S"
+        lines = [f"数据时间：{data_time.strftime(fmt)} UTC+8"]
+        if show_both:
+            lines.append(f"获取时间：{fetched.strftime(fmt)} UTC+8")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _maintenance_window(verdict: object, services: list) -> Optional[tuple]:
+        if verdict != "maintenance" or len(services) < 2 or any(
+            service.get("state") != "maintenance" for service in services
+        ):
+            return None
+        notes = {AwmcMaimaiStatusPlugin.display_text(s.get("duration_text")) for s in services}
+        if len(notes) != 1:
+            return None
+        note = next(iter(notes))
+        match = re.fullmatch(r"维护窗口 (\d{1,2})-(\d{1,2}) 点", note or "")
+        if not match:
+            return None
+        start, end = map(int, match.groups())
+        if not (0 <= start <= 23 and 0 <= end <= 24):
+            return None
+        return note, f"（{start:02d}:00 至 {end:02d}:00）"
+
+    def format_status_blocks(self, data: dict, fetched_at: Optional[float] = None) -> list:
         # verdict is authoritative; the legacy status can say normal while recovering.
         verdict = data.get("verdict", "nodata")
-        blocks = [f"舞萌DX 服务器状态\n总体状态：{self.status_label(verdict)}"]
-        timestamp = self.display_text(data.get("timestamp"))
-        if timestamp:
-            blocks[0] += f"\n数据时间：{timestamp}"
-        services = data.get("services", [])
+        services = data.get("services")
+        services = [s for s in services if isinstance(s, dict)] if isinstance(services, list) else []
+        maintenance = self._maintenance_window(verdict, services)
+        headline = self.status_label(verdict) + (maintenance[1] if maintenance else "")
+        blocks = [f"舞萌DX 服务器状态\n{headline}"]
         service_lines = ["【服务状态】"]
-        for service in services if isinstance(services, list) else []:
-            if not isinstance(service, dict):
-                continue
+        for service in services:
             name = self.display_text(service.get("name")) or self.display_text(service.get("key"), "未知服务")
-            service_lines.append(
-                f"{name}："
-                f"{self.status_label(service.get('state'))}"
-            )
+            line = f"{name}：{self.status_label(service.get('state'))}"
             latency = service.get("latency")
             if isinstance(latency, (int, float)) and not isinstance(latency, bool) and 0 <= latency < float('inf'):
-                service_lines.append(f"  当前延迟：{latency} ms")
-            if isinstance(service.get("duration_text"), str) and service["duration_text"]:
-                service_lines.append(f"  {service['duration_text']}")
+                line += f"（{latency} ms）"
+            service_lines.append(line)
+            duration = self.display_text(service.get("duration_text"))
+            if duration and not (maintenance and duration == maintenance[0]):
+                service_lines.append(f"  {duration}")
         if len(service_lines) == 1:
             service_lines.append("暂无服务数据")
         blocks.append("\n".join(service_lines))
         reports = data.get("reports")
         if isinstance(reports, dict):
             counts = [reports.get("anomaly_count"), reports.get("normal_count")]
-            if all(isinstance(n, int) and not isinstance(n, bool) and n >= 0 for n in counts):
-                blocks.append(f"【近1小时玩家上报】\n异常 {counts[0]} 条，正常 {counts[1]} 条（不等同于服务宕机次数）")
+            if all(isinstance(n, int) and not isinstance(n, bool) and n >= 0 for n in counts) and any(counts):
+                blocks.append(f"【近 1 小时玩家上报】\n异常 {counts[0]} 条，正常 {counts[1]} 条")
         broadcast = data.get("broadcast")
         if isinstance(broadcast, dict) and isinstance(broadcast.get("msg"), str) and broadcast["msg"].strip():
             blocks.append("【公告】\n" + broadcast["msg"].strip())
-        blocks.append("数据来源于 isMaiDown by Chongxi\nhttps://mai.chongxi.us")
+        if fetched_at is not None:
+            blocks.append(self._format_times(data.get("timestamp"), fetched_at))
+        blocks.append(ATTRIBUTION)
         return blocks
 
     async def build_status_blocks(self) -> list:
-        blocks = self.format_status_blocks(await self.fetch_status())
-        blocks[0] += (
-            f"\n数据获取：{self.format_timestamp(self._status_fetched_at)}"
-            f"（{self._status_cache_seconds}秒内复用）"
-        )
-        return blocks
+        snapshot = await self._fetch_status_snapshot()
+        return self.format_status_blocks(snapshot.data, snapshot.fetched_at)
 
     async def get_image_snapshot(self) -> Optional[ImageSnapshot]:
         """获取图片及其生成时间、来源的不可变快照。"""
@@ -151,11 +195,11 @@ class AwmcMaimaiStatusPlugin(Star):
             logger.info("使用缓存的截图")
             return self._image_cache
         if self._screenshot_task is None or self._screenshot_task.done():
-            self._screenshot_task = asyncio.create_task(self._capture_or_render_image())
+            self._screenshot_task = asyncio.create_task(self._capture_image())
             self._screenshot_task.add_done_callback(self._consume_task_exception)
         return await asyncio.shield(self._screenshot_task)
 
-    async def _capture_or_render_image(self) -> Optional[ImageSnapshot]:
+    async def _capture_image(self) -> Optional[ImageSnapshot]:
         try:
             # 使用 playwright 直接截图外部网页
             from playwright.async_api import async_playwright
@@ -174,70 +218,45 @@ class AwmcMaimaiStatusPlugin(Star):
                     )
                     page = await context.new_page()
 
-                    # 注入中文字体 CSS（使用 Google Fonts Noto Sans SC）
-                    await page.add_init_script('''
-                        // 等待 DOM 加载后注入字体
-                        document.addEventListener('DOMContentLoaded', function() {
-                            const link = document.createElement('link');
-                            link.href = 'https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;700&display=swap';
-                            link.rel = 'stylesheet';
-                            document.head.appendChild(link);
-
-                            // 设置全局字体
-                            const style = document.createElement('style');
-                            style.textContent = `
-                                * {
-                                    font-family: 'Noto Sans SC', 'Microsoft YaHei', 'SimHei', 'PingFang SC', sans-serif !important;
-                                }
-                            `;
-                            document.head.appendChild(style);
-                        });
-                    ''')
-
-                    # 设置视口大小
                     await page.set_viewport_size({"width": 1280, "height": 800})
+                    response = await page.goto(
+                        self.screenshot_url, wait_until="domcontentloaded", timeout=15000
+                    )
+                    if response is None or not 200 <= response.status < 400:
+                        raise RuntimeError("状态页未能加载")
 
-                    # 访问页面
-                    response = await page.goto(self.screenshot_url, wait_until="networkidle", timeout=30000)
-                    if response is not None and response.status >= 400:
-                        raise RuntimeError(f"状态页 HTTP {response.status}")
-
-                    # 等待字体加载
-                    await page.wait_for_timeout(3000)
-
-                    # 截图
-                    screenshot_bytes = await page.screenshot(full_page=True, type="png")
+                    if self.screenshot_url.rstrip("/") == DEFAULT_PAGE:
+                        # 数据和图表异步就绪；实时连接不必等到全站网络空闲。
+                        await page.get_by_role(
+                            "heading", name="服务器状态", exact=True
+                        ).first.wait_for(state="visible", timeout=8000)
+                        await page.wait_for_function(
+                            """() => Array.from(document.querySelectorAll('span, p, div'))
+                                .some((node) => node.innerText?.trim().startsWith('数据更新于')
+                                    && node.getClientRects().length > 0)""",
+                            timeout=10000,
+                        )
+                    await page.evaluate(
+                        "Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, 1500))])"
+                    )
+                    screenshot_bytes = await page.screenshot(
+                        full_page=True, type="png", animations="disabled", timeout=10000
+                    )
+                    taken_at = time.time()
 
                 finally:
                     await browser.close()
 
-            source = (
-                "数据来源于 isMaiDown by Chongxi · https://mai.chongxi.us"
-                if self.screenshot_url.rstrip("/") == "https://mai.chongxi.us"
-                else f"截图页面：{self.screenshot_url}"
-            )
-            return self._cache_image(screenshot_bytes, source)
+            source = (ATTRIBUTION if self.screenshot_url.rstrip("/") == DEFAULT_PAGE
+                      else f"截图页面：{self.screenshot_url}")
+            return self._cache_image(screenshot_bytes, source, taken_at)
 
         except Exception as e:
             logger.error(f"Playwright 截图失败: {e}")
-
-            # 回退：使用 text_to_image
-            try:
-                group_blocks = await self.build_status_blocks()
-                full_text = "\n\n".join(group_blocks)
-                url = await self.text_to_image(full_text)
-                if url:
-                    # Freeze local render files too; remote renderer URLs remain supported.
-                    content = url if url.startswith(("https://", "http://")) else Path(url).read_bytes()
-                    return self._cache_image(
-                        content, "数据来源于 isMaiDown by Chongxi · https://mai.chongxi.us"
-                    )
-            except Exception as e2:
-                logger.error(f"text_to_image 也失败: {e2}")
             return None
 
-    def _cache_image(self, content: bytes | str, source: str) -> ImageSnapshot:
-        snapshot = ImageSnapshot(content, time.time(), source)
+    def _cache_image(self, content: bytes, source: str, taken_at: Optional[float] = None) -> ImageSnapshot:
+        snapshot = ImageSnapshot(content, time.time() if taken_at is None else taken_at, source)
         self._image_cache = snapshot
         self._screenshot_cached_at = monotonic()
         return snapshot
@@ -260,18 +279,15 @@ class AwmcMaimaiStatusPlugin(Star):
                 yield event.plain_result("正在获取截图，请稍候...")
                 snapshot = await self.get_image_snapshot()
                 if snapshot:
+                    taken = datetime.fromtimestamp(snapshot.generated_at, BEIJING)
                     yield event.plain_result(
-                        f"图片生成：{self.format_timestamp(snapshot.generated_at)}"
-                        f"（最多缓存{self._cache_minutes}分钟）\n"
+                        f"截图时间：{taken:%Y-%m-%d %H:%M:%S} UTC+8\n"
                         f"{snapshot.source}"
                     )
-                    if isinstance(snapshot.content, bytes):
-                        from astrbot.api.message_components import Image
-                        yield event.chain_result([Image.fromBytes(snapshot.content)])
-                    else:
-                        yield event.image_result(snapshot.content)
+                    from astrbot.api.message_components import Image
+                    yield event.chain_result([Image.fromBytes(snapshot.content)])
                 else:
-                    yield event.plain_result("截图失败，已切换到文本模式...")
+                    yield event.plain_result("网页截图失败，下面是文字状态")
                     # 失败时回退到文本
                     group_blocks = await self.build_status_blocks()
                     yield event.plain_result("\n\n".join(group_blocks))
