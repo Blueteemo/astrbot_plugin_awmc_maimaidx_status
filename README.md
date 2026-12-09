@@ -2,7 +2,7 @@
 
 > 舞萌DX 服务器状态查询 — 基于 isMaiDown 公开 API
 
-![AstrBot](https://img.shields.io/badge/%F0%9F%A4%96-AstrBot%20Plugin-7289DA) ![Version](https://img.shields.io/badge/version-1.1.0-3B82F6) ![Python](https://img.shields.io/badge/python-3.12+-blue.svg) ![License](https://img.shields.io/badge/license-MIT-FF6B6B)
+![AstrBot](https://img.shields.io/badge/%F0%9F%A4%96-AstrBot%20Plugin-7289DA) ![Version](https://img.shields.io/badge/version-1.1.1-3B82F6) ![Python](https://img.shields.io/badge/python-3.12+-blue.svg) ![License](https://img.shields.io/badge/license-MIT-FF6B6B)
 
 查询 [舞萌DX](https://maimai.wahlap.com/) 各服务器的实时状态，数据来源于 [isMaiDown](https://mai.chongxi.us) by Chongxi。
 
